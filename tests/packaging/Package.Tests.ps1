@@ -101,6 +101,22 @@ function Assert-PinnedActions {
     }
 }
 
+function Normalize-WorkflowContent {
+    param([string] $WorkflowContent)
+
+    return [regex]::Replace($WorkflowContent, '\r\n?', "`n")
+}
+
+function Assert-CIWorkflowSecurity {
+    param([string] $WorkflowContent)
+
+    $normalizedWorkflow = Normalize-WorkflowContent -WorkflowContent $WorkflowContent
+    if ($normalizedWorkflow -notmatch '(?m)^permissions:\n  contents: read$' -or
+        $normalizedWorkflow -match '(?i)\$\{\{\s*secrets\.|\bsecrets\.') {
+        throw 'CI must use read-only repository permissions and must not reference release secrets.'
+    }
+}
+
 function Assert-WorkflowPowerShellSyntax {
     param([string] $WorkflowContent)
 
@@ -336,16 +352,13 @@ try {
         '-p:RequireGitHubMsix=true',
         '--output', $missingPayloadOutputDirectory
     )
-    $missingPayloadBuildFailed = $false
-    try {
-        & dotnet @missingPayloadArguments
-        $missingPayloadBuildFailed = $LASTEXITCODE -ne 0
-    }
-    catch {
-        $missingPayloadBuildFailed = $true
-    }
-    if (-not $missingPayloadBuildFailed) {
+    $missingPayloadOutput = (& dotnet @missingPayloadArguments 2>&1 | Out-String)
+    $missingPayloadExitCode = $LASTEXITCODE
+    if ($missingPayloadExitCode -eq 0) {
         throw 'Installer publish unexpectedly succeeded without an embedded MSIX payload.'
+    }
+    if ($missingPayloadOutput -notmatch 'Set GitHubMsixPath to the verified GitHub MSIX before publishing the installer\.') {
+        throw "Installer publish failed without the expected missing-payload diagnostic (exit code $missingPayloadExitCode):`n$missingPayloadOutput"
     }
     $global:LASTEXITCODE = 0
 
@@ -353,16 +366,28 @@ try {
         & $verifyInstallerScript -InstallerPath $installerExecutable -ExpectedPublisher 'CN=Test GitHub' -VerifiedPackagePath $githubPackagePath -ExtractedPackagePath (Join-Path $testDirectory 'must-not-extract.msix')
     } -ExpectedMessage 'not valid and trusted'
 
-    $ciWorkflow = [System.IO.File]::ReadAllText($ciWorkflowPath)
-    if ($ciWorkflow -notmatch '(?m)^permissions:\r?\n  contents: read$' -or $ciWorkflow -match '(?i)\$\{\{\s*secrets\.|\bsecrets\.') {
-        throw 'CI must use read-only repository permissions and must not reference release secrets.'
+    $ciWorkflowSource = [System.IO.File]::ReadAllText($ciWorkflowPath)
+    foreach ($lineEnding in @("`n", "`r`n")) {
+        $ciWorkflowVariant = [regex]::Replace($ciWorkflowSource, '\r\n?', $lineEnding)
+        Assert-CIWorkflowSecurity -WorkflowContent $ciWorkflowVariant
+
+        $writableCiWorkflow = $ciWorkflowVariant -replace '(?m)^permissions:\r?\n  contents: read$', "permissions:$lineEnding  contents: write"
+        Assert-Throws -Action {
+            Assert-CIWorkflowSecurity -WorkflowContent $writableCiWorkflow
+        } -ExpectedMessage 'read-only repository permissions'
+
+        $ciWorkflowWithSecret = $ciWorkflowVariant + $lineEnding + '# secrets.TEST_TOKEN'
+        Assert-Throws -Action {
+            Assert-CIWorkflowSecurity -WorkflowContent $ciWorkflowWithSecret
+        } -ExpectedMessage 'must not reference release secrets'
     }
+    $ciWorkflow = Normalize-WorkflowContent -WorkflowContent $ciWorkflowSource
     if ($ciWorkflow -notmatch '(?m)^on:\r?\n  push:\r?\n  pull_request:') {
         throw 'CI must run for pushes and pull requests.'
     }
     Assert-PinnedActions -WorkflowContent $ciWorkflow
 
-    $releaseWorkflow = [System.IO.File]::ReadAllText($releaseWorkflowPath)
+    $releaseWorkflow = Normalize-WorkflowContent -WorkflowContent ([System.IO.File]::ReadAllText($releaseWorkflowPath))
     $ciGateContent = [System.IO.File]::ReadAllText($ciGateScript)
     $ciGateJob = [regex]::Match($releaseWorkflow, '(?s)  wait-for-ci:\r?\n(.*?)(?:\r?\n  [a-z][a-z-]+:\r?\n|\z)')
     if (-not $ciGateJob.Success -or
