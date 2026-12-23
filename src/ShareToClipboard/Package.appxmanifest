@@ -7,7 +7,7 @@
   <Identity Name="GhostToys.ShareToClipboard" Publisher="CN=Ghost Toys Development" Version="1.0.0.0" />
   <Properties>
     <DisplayName>Copy to Clipboard</DisplayName>
-    <PublisherDisplayName>Ghost Toys</PublisherDisplayName>
+    <PublisherDisplayName>Ghost Designs</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
   <Dependencies>
