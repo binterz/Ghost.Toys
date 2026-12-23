@@ -4,6 +4,7 @@ $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'
 $packageScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Package.ps1'
 $verifyScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Verify-GitHubPackage.ps1'
 $verifyInstallerScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Verify-GitHubInstaller.ps1'
+$ciGateScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Wait-ForCI.ps1'
 $installerProject = Join-Path $repositoryRoot 'src\ShareToClipboard.Installer\ShareToClipboard.Installer.csproj'
 $installerSource = Join-Path $repositoryRoot 'src\ShareToClipboard.Installer\Program.cs'
 $sourceProject = Join-Path $repositoryRoot 'src\ShareToClipboard\ShareToClipboard.csproj'
@@ -362,6 +363,19 @@ try {
     Assert-PinnedActions -WorkflowContent $ciWorkflow
 
     $releaseWorkflow = [System.IO.File]::ReadAllText($releaseWorkflowPath)
+    $ciGateContent = [System.IO.File]::ReadAllText($ciGateScript)
+    $ciGateJob = [regex]::Match($releaseWorkflow, '(?s)  wait-for-ci:\r?\n(.*?)(?:\r?\n  [a-z][a-z-]+:\r?\n|\z)')
+    if (-not $ciGateJob.Success -or
+        $ciGateJob.Groups[1].Value -notmatch '(?m)^    permissions:\r?\n      actions: read\r?\n      contents: read$' -or
+        $ciGateJob.Groups[1].Value -notmatch 'Wait-ForCI\.ps1' -or
+        $ciGateJob.Groups[1].Value -match '(?i)secrets\.' -or
+        $releaseWorkflow -notmatch '(?s)build-release-inputs:\r?\n    needs:\r?\n      - wait-for-ci\r?\n    if: github\.ref == ''refs/heads/main'' && needs\.wait-for-ci\.result == ''success''' -or
+        $ciGateContent -notmatch 'event=push&head_sha=\$CommitSha' -or
+        $ciGateContent -notmatch 'latestObservedRun\.conclusion -ceq .success.' -or
+        $ciGateContent -notmatch 'Timed out waiting for CI run' -or
+        $releaseWorkflow -match '(?m)^\s+run:\s+Write-Output "SignPath request .*completed:') {
+        throw 'Release work must wait for successful same-commit main push CI, with a bounded fail-closed gate and valid YAML reporting syntax.'
+    }
     $repositoryVariables = @(
         'DOTNET_VERSION',
         'GITHUB_PACKAGE_IDENTITY_NAME',

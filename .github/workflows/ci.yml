@@ -41,3 +41,7 @@ jobs:
       - name: Test MSIX packaging
         run: .\tests\packaging\Package.Tests.ps1
         shell: pwsh
+
+      - name: Test release CI gate
+        run: .\tests\packaging\CIReleaseGate.Tests.ps1
+        shell: pwsh

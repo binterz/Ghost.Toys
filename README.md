@@ -21,6 +21,7 @@ dotnet build .\src\ShareToClipboard\ShareToClipboard.csproj --configuration Rele
 dotnet build .\tests\ShareToClipboard.Tests\ShareToClipboard.Tests.csproj --configuration Release --no-restore -p:BuildProjectReferences=false
 dotnet test .\tests\ShareToClipboard.Tests\ShareToClipboard.Tests.csproj --configuration Release --no-build --no-restore
 .\tests\packaging\Package.Tests.ps1
+.\tests\packaging\CIReleaseGate.Tests.ps1
 ```
 
 ## GitHub release signing
@@ -47,6 +48,8 @@ Configure the non-secret settings below as **repository variables** under **Sett
 | `STORE_PRODUCT_IS_FREE` | Set to `true` only after confirming the product is free; all other values keep Store submission disabled. |
 
 Keep `SIGNPATH_API_TOKEN` as a secret in the protected `github-signing` environment. Keep `AZURE_AD_TENANT_ID`, `AZURE_AD_APPLICATION_CLIENT_ID`, `AZURE_AD_APPLICATION_SECRET`, and `SELLER_ID` as secrets in the protected `store-submission` environment; do not put credentials in variables or workflow source. Configure required reviewers and allowed branches for the `release-build`, `github-signing`, and `github-release` environments. The release version remains committed in `src/ShareToClipboard/ShareToClipboard.csproj`; the workflow deliberately has no release-version dispatch input.
+
+Before `release-build` can start, `wait-for-ci` polls the CI workflow-runs API for a successful `push` run of `ci.yml` on `main` for the exact dispatched commit SHA. Pull-request runs and runs for any other branch or commit cannot satisfy this gate. A failed or cancelled matching run, API error, missing run, or 30-minute timeout blocks all release build, signing, publication, and Store submission jobs. If CI fails, fix the issue in a reviewed change or rerun CI for the same commit; once that exact commit has a successful CI run, dispatch a new release. If no matching run appears before timeout, confirm CI ran on `main` at the dispatched SHA, then dispatch again after it completes successfully.
 
 Each signing request waits up to 30 minutes for SignPath approval and completion. A rejection, timeout, missing credential, invalid signature, missing timestamp, unexpected signer/publisher, or manifest mismatch fails the workflow and prevents GitHub publication; there is no unsigned or development-signed fallback. On timeout, check the request status in SignPath before retrying because the request may still be pending. After rejection, resolve the policy or approval issue and start a new reviewed workflow run; after missing credentials, configure the protected environment secret before retrying. Never publish the unsigned artifact or a local development package as a substitute. GitHub publication starts as a draft only after both signatures and the embedded-package hash are verified; if asset upload fails, inspect the draft and tag and either complete or remove both before retrying, because the version gate intentionally rejects an existing tag.
 

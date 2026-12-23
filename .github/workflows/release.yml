@@ -27,8 +27,32 @@ env:
   SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
 
 jobs:
-  build-release-inputs:
+  wait-for-ci:
     if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check out the dispatched commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Wait for successful CI on this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT_SHA: ${{ github.sha }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          & .\src\ShareToClipboard\Wait-ForCI.ps1 -Repository $env:GITHUB_REPOSITORY -CommitSha $env:RELEASE_COMMIT_SHA -Token $env:GH_TOKEN -ApiBaseUrl $env:GITHUB_API_URL -TimeoutSeconds 1800
+
+  build-release-inputs:
+    needs:
+      - wait-for-ci
+    if: github.ref == 'refs/heads/main' && needs.wait-for-ci.result == 'success'
     runs-on: windows-latest
     environment: release-build
     timeout-minutes: 45
@@ -280,7 +304,8 @@ jobs:
         env:
           SIGNING_REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
           SIGNING_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
-        run: Write-Output "SignPath request $env:SIGNING_REQUEST_ID completed: $env:SIGNING_REQUEST_URL"
+        run: |
+          Write-Output "SignPath request $env:SIGNING_REQUEST_ID completed: $env:SIGNING_REQUEST_URL"
 
       - name: Confirm and normalize signed MSIX output
         shell: pwsh
