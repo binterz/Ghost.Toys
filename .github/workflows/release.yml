@@ -35,7 +35,7 @@ env:
 
 jobs:
   build-release-inputs:
-    if: github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.ref == 'refs/heads/main'
+    if: github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.head_repository.full_name == github.repository && github.ref == 'refs/heads/master'
     runs-on: windows-latest
     environment: release-build
     timeout-minutes: 45
@@ -158,7 +158,7 @@ jobs:
 
   package-github:
     needs: build-release-inputs
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.github_enabled == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -196,7 +196,7 @@ jobs:
 
   package-store:
     needs: build-release-inputs
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.store_enabled == 'true'
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.store_enabled == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     permissions:
@@ -236,7 +236,7 @@ jobs:
     needs:
       - build-release-inputs
       - package-github
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.package-github.outputs.artifact_id != ''
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.package-github.outputs.artifact_id != ''
     runs-on: windows-latest
     environment: github-signing
     timeout-minutes: 45
@@ -316,7 +316,7 @@ jobs:
     needs:
       - build-release-inputs
       - sign-and-upload-github
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.github_enabled == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -378,7 +378,7 @@ jobs:
     needs:
       - build-release-inputs
       - build-github-installer
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.build-github-installer.outputs.artifact_id != ''
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.build-github-installer.outputs.artifact_id != ''
     runs-on: windows-latest
     environment: github-signing
     timeout-minutes: 45
@@ -442,7 +442,7 @@ jobs:
     needs:
       - build-release-inputs
       - package-store
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.store_enabled == 'true' && needs.package-store.outputs.artifact_id != ''
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.store_enabled == 'true' && needs.package-store.outputs.artifact_id != ''
     runs-on: windows-latest
     environment: store-submission
     timeout-minutes: 45
@@ -544,7 +544,7 @@ jobs:
     needs:
       - build-release-inputs
       - sign-github-installer
-    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    if: github.ref == 'refs/heads/master' && needs.build-release-inputs.outputs.github_enabled == 'true'
     runs-on: windows-latest
     environment: github-release
     timeout-minutes: 20

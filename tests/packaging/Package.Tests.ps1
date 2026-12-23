@@ -106,6 +106,53 @@ function Normalize-WorkflowContent {
     return [regex]::Replace($WorkflowContent, '\r\n?', "`n")
 }
 
+function Assert-ReleaseBranchConfiguration {
+    param([string] $WorkflowContent)
+
+    $branch = 'master'
+    $triggerPattern = '(?m)^on:\n  workflow_run:\n    workflows:\n      - CI\n    types:\n      - completed\n    branches:\n      - ' + [regex]::Escape($branch) + '(?:\n|$)'
+    if ($WorkflowContent -notmatch $triggerPattern) {
+        throw "Release workflow trigger must target $branch."
+    }
+
+    $buildJob = [regex]::Match($WorkflowContent, '(?ms)^  build-release-inputs:\n(?<body>.*?)(?=^  [a-z][a-z-]+:\n|\z)')
+    $buildGuard = [regex]::Match($buildJob.Groups['body'].Value, '(?m)^    if: (.+)$')
+    $requiredBuildConditions = @(
+        "github.event.workflow_run.name == 'CI'",
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.head_branch == '$branch'",
+        'github.event.workflow_run.head_repository.full_name == github.repository',
+        "github.ref == 'refs/heads/$branch'"
+    )
+    if (-not $buildJob.Success -or -not $buildGuard.Success) {
+        throw 'Release build job must have a guarded condition targeting master.'
+    }
+    foreach ($condition in $requiredBuildConditions) {
+        if ($buildGuard.Groups[1].Value -notmatch [regex]::Escape($condition)) {
+            throw "Release build guard must include '$condition' and target master."
+        }
+    }
+
+    $downstreamJobs = @(
+        'package-github',
+        'package-store',
+        'sign-and-upload-github',
+        'build-github-installer',
+        'sign-github-installer',
+        'submit-store-update',
+        'publish-github-release'
+    )
+    foreach ($jobName in $downstreamJobs) {
+        $jobPattern = '(?ms)^  ' + [regex]::Escape($jobName) + ':\n(?<body>.*?)(?=^  [a-z][a-z-]+:\n|\z)'
+        $job = [regex]::Match($WorkflowContent, $jobPattern)
+        $jobGuard = [regex]::Match($job.Groups['body'].Value, "(?m)^    if: .*github\.ref == 'refs/heads/$([regex]::Escape($branch))'.*$")
+        if (-not $job.Success -or -not $jobGuard.Success) {
+            throw "Release job '$jobName' must be guarded for refs/heads/master."
+        }
+    }
+}
+
 function Assert-CIWorkflowSecurity {
     param([string] $WorkflowContent)
 
@@ -390,13 +437,32 @@ try {
     Assert-PinnedActions -WorkflowContent $ciWorkflow
 
     $releaseWorkflow = Normalize-WorkflowContent -WorkflowContent ([System.IO.File]::ReadAllText($releaseWorkflowPath))
-    $ciWorkflowRunTrigger = '(?m)^on:\n  workflow_run:\n    workflows:\n      - CI\n    types:\n      - completed\n    branches:\n      - main(?:\n|$)'
-    $releaseBuildGuard = "(?m)^    if: github\.event\.workflow_run\.name == 'CI' && github\.event\.workflow_run\.conclusion == 'success' && github\.event\.workflow_run\.event == 'push' && github\.event\.workflow_run\.head_branch == 'main' && github\.event\.workflow_run\.head_repository\.full_name == github\.repository && github\.ref == 'refs/heads/main'$"
+    Assert-ReleaseBranchConfiguration -WorkflowContent $releaseWorkflow
+    $wrongTriggerBranchWorkflow = $releaseWorkflow -replace '(?m)^      - master$', '      - main'
+    Assert-Throws -Action {
+        Assert-ReleaseBranchConfiguration -WorkflowContent $wrongTriggerBranchWorkflow
+    } -ExpectedMessage 'must target master'
+    $wrongGuardBranchWorkflow = $releaseWorkflow -replace "head_branch == 'master'", "head_branch == 'main'" -replace "refs/heads/master", "refs/heads/main"
+    Assert-Throws -Action {
+        Assert-ReleaseBranchConfiguration -WorkflowContent $wrongGuardBranchWorkflow
+    } -ExpectedMessage 'target master'
+    $packageStoreJob = [regex]::Match($releaseWorkflow, '(?ms)^  package-store:\n(?<body>.*?)(?=^  [a-z][a-z-]+:\n|\z)')
+    $packageStoreGuard = [regex]::Match($packageStoreJob.Groups['body'].Value, '(?m)^    if: .+$')
+    if (-not $packageStoreGuard.Success -or $packageStoreGuard.Value -notmatch 'refs/heads/master') {
+        throw 'Could not create the downstream branch-guard test fixture.'
+    }
+    $wrongDownstreamGuardWorkflow = $releaseWorkflow.Replace(
+        $packageStoreGuard.Value,
+        $packageStoreGuard.Value.Replace('refs/heads/master', 'refs/heads/main'))
+    if ($wrongDownstreamGuardWorkflow -ceq $releaseWorkflow) {
+        throw 'Could not mutate the package-store branch-guard test fixture.'
+    }
+    Assert-Throws -Action {
+        Assert-ReleaseBranchConfiguration -WorkflowContent $wrongDownstreamGuardWorkflow
+    } -ExpectedMessage "Release job 'package-store'"
     $checkoutCount = [regex]::Matches($releaseWorkflow, 'uses: actions/checkout@[0-9a-f]{40}').Count
     $testedCommitCheckoutCount = [regex]::Matches($releaseWorkflow, 'ref: \$\{\{ github\.event\.workflow_run\.head_sha \}\}').Count
-    if ($releaseWorkflow -notmatch $ciWorkflowRunTrigger -or
-        $releaseWorkflow -notmatch $releaseBuildGuard -or
-        $releaseWorkflow -match '(?m)^  workflow_dispatch:$' -or
+    if ($releaseWorkflow -match '(?m)^  workflow_dispatch:$' -or
         $releaseWorkflow -match '(?i)wait-for-ci|Wait-ForCI\.ps1' -or
         $ciWorkflow -match '(?i)CIReleaseGate\.Tests\.ps1|Wait-ForCI\.ps1' -or
         $checkoutCount -eq 0 -or $checkoutCount -ne $testedCommitCheckoutCount -or
@@ -404,7 +470,7 @@ try {
         $releaseWorkflow -notmatch 'target_commitish = \$env:RELEASE_COMMIT_SHA' -or
         $releaseWorkflow -match 'target_commitish = \$env:GITHUB_SHA' -or
         $releaseWorkflow -match '(?m)^\s+run:\s+Write-Output "SignPath request .*completed:') {
-        throw 'Release must automatically follow successful same-repository main push CI and build/tag the exact tested commit, without polling or manual dispatch.'
+        throw 'Release must automatically follow successful same-repository master push CI and build/tag the exact tested commit, without polling or manual dispatch.'
     }
     $repositoryVariables = @(
         'DOTNET_VERSION',
@@ -439,11 +505,11 @@ try {
         throw 'Release workflow must fail closed when signing or Store product variables are missing or placeholders.'
     }
     if ($releaseWorkflow -notmatch '(?m)^permissions:\r?\n  contents: read$' -or
-        $releaseWorkflow -notmatch '(?m)^    if: github\.ref == ''refs/heads/main''(?:$| &&)' -or
+        $releaseWorkflow -notmatch '(?m)^    if: github\.ref == ''refs/heads/master''(?:$| &&)' -or
         $releaseWorkflow -notmatch '(?m)^    environment: release-build$' -or
         $releaseWorkflow -notmatch '(?m)^  workflow_run:$' -or
         $releaseWorkflow -match '(?m)^  (push|pull_request):') {
-        throw 'Release workflow must be CI-completion-only, main-only, protected by release-build, and read-only.'
+        throw 'Release workflow must be CI-completion-only, master-only, protected by release-build, and read-only.'
     }
     if ($releaseWorkflow -notmatch 'git tag --list' -or $releaseWorkflow -notmatch 'must be greater than the latest release tag') {
         throw 'Release workflow must reject duplicate and non-increasing versions.'
