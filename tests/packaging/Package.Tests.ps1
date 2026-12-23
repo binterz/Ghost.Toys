@@ -371,7 +371,10 @@ try {
         $ciWorkflowVariant = [regex]::Replace($ciWorkflowSource, '\r\n?', $lineEnding)
         Assert-CIWorkflowSecurity -WorkflowContent $ciWorkflowVariant
 
-        $writableCiWorkflow = $ciWorkflowVariant -replace '(?m)^permissions:\r?\n  contents: read$', "permissions:$lineEnding  contents: write"
+        $writableCiWorkflow = $ciWorkflowVariant -replace '(?m)^permissions:\r?\n  contents: read(?=\r?$)', "permissions:$lineEnding  contents: write"
+        if ($writableCiWorkflow -notmatch '(?m)^permissions:\r?\n  contents: write\r?$') {
+            throw 'Could not create writable-permissions test fixture.'
+        }
         Assert-Throws -Action {
             Assert-CIWorkflowSecurity -WorkflowContent $writableCiWorkflow
         } -ExpectedMessage 'read-only repository permissions'
