@@ -1,0 +1,629 @@
+name: Windows release package inputs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_VERSION: ${{ vars.DOTNET_VERSION }}
+  GITHUB_PACKAGE_IDENTITY_NAME: ${{ vars.GITHUB_PACKAGE_IDENTITY_NAME }}
+  GITHUB_PACKAGE_PUBLISHER: ${{ vars.GITHUB_PACKAGE_PUBLISHER }}
+  GITHUB_PACKAGE_DISPLAY_NAME: ${{ vars.GITHUB_PACKAGE_DISPLAY_NAME }}
+  STORE_PACKAGE_IDENTITY_NAME: ${{ vars.STORE_PACKAGE_IDENTITY_NAME }}
+  STORE_PACKAGE_PUBLISHER: ${{ vars.STORE_PACKAGE_PUBLISHER }}
+  STORE_PACKAGE_DISPLAY_NAME: ${{ vars.STORE_PACKAGE_DISPLAY_NAME }}
+  STORE_PRODUCT_ID: ${{ vars.STORE_PRODUCT_ID }}
+  STORE_PRODUCT_IS_FREE: ${{ vars.STORE_PRODUCT_IS_FREE }}
+  SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+  SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+  SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+  SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+  SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
+
+jobs:
+  build-release-inputs:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: release-build
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release-version.outputs.version }}
+      tag: ${{ steps.release-version.outputs.tag }}
+      github_enabled: ${{ steps.release-version.outputs.github_enabled }}
+      store_enabled: ${{ steps.release-version.outputs.store_enabled }}
+      publish_artifact_id: ${{ steps.upload-publish-payload.outputs.artifact-id }}
+    steps:
+      - name: Check out full history and tags
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Validate .NET SDK repository variable
+        shell: pwsh
+        run: |
+          if ($env:DOTNET_VERSION -notmatch '^8\.0\.(x|[0-9]+)$') {
+              throw 'Set the repository variable DOTNET_VERSION to 8.0.x or an exact .NET 8.0 SDK version.'
+          }
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Validate release identities and unique version
+        id: release-version
+        shell: pwsh
+        run: |
+          $packageScript = '.\src\ShareToClipboard\Package.ps1'
+          $githubEnabled = 'false'
+          try {
+              & $packageScript -Channel GitHub -IdentityName $env:GITHUB_PACKAGE_IDENTITY_NAME -Publisher $env:GITHUB_PACKAGE_PUBLISHER -DisplayName $env:GITHUB_PACKAGE_DISPLAY_NAME -ValidateOnly
+              $githubEnabled = 'true'
+          }
+          catch {
+              Write-Warning "GitHub release channel is unavailable: $($_.Exception.Message)"
+          }
+          $storeEnabled = 'false'
+          try {
+              & $packageScript -Channel Store -IdentityName $env:STORE_PACKAGE_IDENTITY_NAME -Publisher $env:STORE_PACKAGE_PUBLISHER -DisplayName $env:STORE_PACKAGE_DISPLAY_NAME -ValidateOnly
+              $storeEnabled = 'true'
+          }
+          catch {
+              Write-Warning "Microsoft Store channel is unavailable: $($_.Exception.Message)"
+          }
+          if ($githubEnabled -ne 'true' -and $storeEnabled -ne 'true') {
+              throw 'Neither release channel has valid reviewed identity settings; no package can be built.'
+          }
+
+          [xml] $project = [System.IO.File]::ReadAllText('.\src\ShareToClipboard\ShareToClipboard.csproj')
+          $version = $project.SelectSingleNode("/*[local-name()='Project']/*[local-name()='PropertyGroup']/*[local-name()='Version']").InnerText.Trim()
+          $releaseTag = "v$version"
+          $exactTags = @(git tag --list $releaseTag)
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect repository tags.' }
+          if ($exactTags.Count -gt 0) { throw "Release tag already exists: $releaseTag" }
+
+          $currentVersion = [System.Version]::Parse($version)
+          $latestVersion = $null
+          foreach ($tag in @(git tag --list 'v*')) {
+              if ($tag -match '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+                  $tagVersion = [System.Version]::Parse("$($Matches[1]).$($Matches[2]).$($Matches[3])")
+                  if ($null -eq $latestVersion -or $tagVersion -gt $latestVersion) { $latestVersion = $tagVersion }
+              }
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect repository tags.' }
+          if ($null -ne $latestVersion -and $currentVersion -le $latestVersion) {
+              throw "Version $version must be greater than the latest release tag v$latestVersion."
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$releaseTag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "github_enabled=$githubEnabled"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "store_enabled=$storeEnabled"
+
+      - name: Restore solution
+        run: dotnet restore .\Ghost.Toys.sln
+        shell: pwsh
+
+      - name: Build the self-contained Windows x64 application once
+        run: dotnet build .\src\ShareToClipboard\ShareToClipboard.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore -p:WindowsAppSDKSelfContained=true
+        shell: pwsh
+
+      - name: Build test assembly against the application build
+        run: dotnet build .\tests\ShareToClipboard.Tests\ShareToClipboard.Tests.csproj --configuration Release --no-restore -p:BuildProjectReferences=false
+        shell: pwsh
+
+      - name: Run .NET tests against the built application
+        run: dotnet test .\tests\ShareToClipboard.Tests\ShareToClipboard.Tests.csproj --configuration Release --no-build --no-restore
+        shell: pwsh
+
+      - name: Verify package staging and development signing
+        run: .\tests\packaging\Package.Tests.ps1
+        shell: pwsh
+
+      - name: Publish the tested application once
+        shell: pwsh
+        run: |
+          $publishDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts\ShareToClipboard\publish'
+          if (Test-Path -LiteralPath $publishDirectory) {
+              Remove-Item -LiteralPath $publishDirectory -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $publishDirectory | Out-Null
+          dotnet publish .\src\ShareToClipboard\ShareToClipboard.csproj --configuration Release --runtime win-x64 --self-contained true --no-build --no-restore -p:WindowsAppSDKSelfContained=true --output $publishDirectory
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
+
+      - name: Upload the single tested win-x64 publish payload
+        id: upload-publish-payload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ steps.release-version.outputs.version }}-published-win-x64
+          path: artifacts/ShareToClipboard/publish
+          if-no-files-found: error
+          retention-days: 14
+
+  package-github:
+    needs: build-release-inputs
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload-github-package.outputs.artifact-id }}
+    steps:
+      - name: Check out reviewed packaging source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Download the tested win-x64 publish payload
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-published-win-x64
+          path: artifacts\ShareToClipboard\publish
+
+      - name: Assemble unsigned GitHub package
+        shell: pwsh
+        run: |
+          & .\src\ShareToClipboard\Package.ps1 -Channel GitHub -IdentityName $env:GITHUB_PACKAGE_IDENTITY_NAME -Publisher $env:GITHUB_PACKAGE_PUBLISHER -DisplayName $env:GITHUB_PACKAGE_DISPLAY_NAME -ValidateOnly
+          & .\src\ShareToClipboard\Package.ps1 -Channel GitHub -IdentityName $env:GITHUB_PACKAGE_IDENTITY_NAME -Publisher $env:GITHUB_PACKAGE_PUBLISHER -DisplayName $env:GITHUB_PACKAGE_DISPLAY_NAME -PublishDirectory '.\artifacts\ShareToClipboard\publish'
+
+      - name: Upload unsigned GitHub package for SignPath
+        id: upload-github-package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-unsigned
+          path: artifacts/ShareToClipboard/ShareToClipboard-GitHub.msix
+          if-no-files-found: error
+          retention-days: 14
+
+  package-store:
+    needs: build-release-inputs
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.store_enabled == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload-store-package.outputs.artifact-id }}
+    steps:
+      - name: Check out reviewed packaging source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Download the tested win-x64 publish payload
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-published-win-x64
+          path: artifacts\ShareToClipboard\publish
+
+      - name: Assemble unsigned Store package
+        shell: pwsh
+        run: |
+          & .\src\ShareToClipboard\Package.ps1 -Channel Store -IdentityName $env:STORE_PACKAGE_IDENTITY_NAME -Publisher $env:STORE_PACKAGE_PUBLISHER -DisplayName $env:STORE_PACKAGE_DISPLAY_NAME -ValidateOnly
+          & .\src\ShareToClipboard\Package.ps1 -Channel Store -IdentityName $env:STORE_PACKAGE_IDENTITY_NAME -Publisher $env:STORE_PACKAGE_PUBLISHER -DisplayName $env:STORE_PACKAGE_DISPLAY_NAME -PublishDirectory '.\artifacts\ShareToClipboard\publish'
+
+      - name: Upload unsigned Store package for Partner Center
+        id: upload-store-package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-store-submission
+          path: artifacts/ShareToClipboard/ShareToClipboard-Store.msix
+          if-no-files-found: error
+          retention-days: 14
+
+  sign-and-upload-github:
+    needs:
+      - build-release-inputs
+      - package-github
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.package-github.outputs.artifact_id != ''
+    runs-on: windows-latest
+    environment: github-signing
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.build-release-inputs.outputs.version }}
+    steps:
+      - name: Check SignPath configuration and protected credential
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+              throw 'SIGNPATH_API_TOKEN is missing from the protected github-signing environment.'
+          }
+          foreach ($setting in @($env:SIGNPATH_ORGANIZATION_ID, $env:SIGNPATH_PROJECT_SLUG, $env:SIGNPATH_SIGNING_POLICY_SLUG, $env:SIGNPATH_ARTIFACT_CONFIGURATION_SLUG)) {
+              if ([string]::IsNullOrWhiteSpace($setting) -or $setting -match '(?i)(placeholder|your[_ -]?|example|todo|change me|<[^>]+>)') {
+                  throw 'SignPath organization, project, signing-policy, and MSIX artifact-configuration values must be reviewed before signing.'
+              }
+          }
+
+      - name: Prepare SignPath output directory
+        shell: pwsh
+        run: |
+          $signedDirectory = Join-Path $env:RUNNER_TEMP 'signpath-signed'
+          if (Test-Path -LiteralPath $signedDirectory) {
+              Remove-Item -LiteralPath $signedDirectory -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $signedDirectory | Out-Null
+
+      - name: Submit unsigned GitHub package to SignPath
+        id: signpath
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.package-github.outputs.artifact_id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: ${{ runner.temp }}\signpath-signed
+
+      - name: Report SignPath request
+        shell: pwsh
+        env:
+          SIGNING_REQUEST_ID: ${{ steps.signpath.outputs.signing-request-id }}
+          SIGNING_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
+        run: Write-Output "SignPath request $env:SIGNING_REQUEST_ID completed: $env:SIGNING_REQUEST_URL"
+
+      - name: Confirm and normalize signed MSIX output
+        shell: pwsh
+        run: |
+          $signedDirectory = Join-Path $env:RUNNER_TEMP 'signpath-signed'
+          $signedPackages = @(Get-ChildItem -LiteralPath $signedDirectory -Filter '*.msix' -File -Recurse)
+          if ($signedPackages.Count -ne 1) {
+              throw "SignPath must return exactly one MSIX package, found $($signedPackages.Count)."
+          }
+          $expectedPath = Join-Path $signedDirectory 'ShareToClipboard-GitHub.msix'
+          if ($signedPackages[0].FullName -ne $expectedPath) {
+              Copy-Item -LiteralPath $signedPackages[0].FullName -Destination $expectedPath -Force
+          }
+
+      - name: Upload signed candidate for release verification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-signed-candidate
+          path: ${{ runner.temp }}\signpath-signed\ShareToClipboard-GitHub.msix
+          if-no-files-found: error
+          retention-days: 14
+
+  build-github-installer:
+    needs:
+      - build-release-inputs
+      - sign-and-upload-github
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload-installer.outputs.artifact-id }}
+    steps:
+      - name: Check out reviewed installer source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download signed GitHub MSIX
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-signed-candidate
+          path: artifacts\github-signed
+
+      - name: Verify the MSIX before embedding
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build-release-inputs.outputs.version }}
+        run: |
+          $packagePath = (Get-ChildItem -LiteralPath '.\artifacts\github-signed' -Filter 'ShareToClipboard-GitHub.msix' -File -Recurse | Select-Object -First 1).FullName
+          if ([string]::IsNullOrWhiteSpace($packagePath)) { throw 'Signed GitHub MSIX is missing.' }
+          & .\src\ShareToClipboard\Verify-GitHubPackage.ps1 -PackagePath $packagePath -ExpectedIdentityName $env:GITHUB_PACKAGE_IDENTITY_NAME -ExpectedPublisher $env:GITHUB_PACKAGE_PUBLISHER -ExpectedVersion "${env:RELEASE_VERSION}.0"
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restore installer project
+        run: dotnet restore .\src\ShareToClipboard.Installer\ShareToClipboard.Installer.csproj
+        shell: pwsh
+
+      - name: Publish self-contained executable with the verified MSIX embedded
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.build-release-inputs.outputs.version }}
+        run: |
+          $packagePath = (Get-ChildItem -LiteralPath '.\artifacts\github-signed' -Filter 'ShareToClipboard-GitHub.msix' -File -Recurse | Select-Object -First 1).FullName
+          $outputDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts\github-installer-unsigned'
+          if (Test-Path -LiteralPath $outputDirectory) { Remove-Item -LiteralPath $outputDirectory -Recurse -Force }
+          dotnet publish .\src\ShareToClipboard.Installer\ShareToClipboard.Installer.csproj --configuration Release --runtime win-x64 --self-contained true --no-restore -p:PublishSingleFile=true -p:RequireGitHubMsix=true "-p:GitHubMsixPath=$packagePath" "-p:Version=$env:RELEASE_VERSION" --output $outputDirectory
+          if ($LASTEXITCODE -ne 0) { throw "Installer publish failed with exit code $LASTEXITCODE." }
+
+      - name: Upload unsigned executable to SignPath
+        id: upload-installer
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-installer-unsigned
+          path: artifacts/github-installer-unsigned/ShareToClipboardInstaller.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  sign-github-installer:
+    needs:
+      - build-release-inputs
+      - build-github-installer
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true' && needs.build-github-installer.outputs.artifact_id != ''
+    runs-on: windows-latest
+    environment: github-signing
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Check installer signing configuration and protected credential
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+              throw 'SIGNPATH_API_TOKEN is missing from the protected github-signing environment.'
+          }
+          foreach ($setting in @($env:SIGNPATH_ORGANIZATION_ID, $env:SIGNPATH_PROJECT_SLUG, $env:SIGNPATH_SIGNING_POLICY_SLUG, $env:SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG)) {
+              if ([string]::IsNullOrWhiteSpace($setting) -or $setting -match '(?i)(placeholder|your[_ -]?|example|todo|change me|<[^>]+>)') {
+                  throw 'SignPath organization, project, signing-policy, and installer artifact-configuration values must be reviewed before signing.'
+              }
+          }
+
+      - name: Prepare signed installer output directory
+        shell: pwsh
+        run: |
+          $signedDirectory = Join-Path $env:RUNNER_TEMP 'signpath-installer-signed'
+          if (Test-Path -LiteralPath $signedDirectory) { Remove-Item -LiteralPath $signedDirectory -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $signedDirectory | Out-Null
+
+      - name: Submit executable to SignPath for separate approval and signing
+        id: signpath-installer
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ env.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ env.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.build-github-installer.outputs.artifact_id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: ${{ runner.temp }}\signpath-installer-signed
+
+      - name: Confirm and normalize signed executable output
+        shell: pwsh
+        run: |
+          $signedDirectory = Join-Path $env:RUNNER_TEMP 'signpath-installer-signed'
+          $signedExecutables = @(Get-ChildItem -LiteralPath $signedDirectory -Filter '*.exe' -File -Recurse)
+          if ($signedExecutables.Count -ne 1) { throw "SignPath must return exactly one installer executable, found $($signedExecutables.Count)." }
+          $expectedPath = Join-Path $signedDirectory 'ShareToClipboardInstaller.exe'
+          if ($signedExecutables[0].FullName -ne $expectedPath) { Copy-Item -LiteralPath $signedExecutables[0].FullName -Destination $expectedPath -Force }
+
+      - name: Upload signed executable candidate for release verification
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-installer-signed-candidate
+          path: ${{ runner.temp }}\signpath-installer-signed\ShareToClipboardInstaller.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  submit-store-update:
+    needs:
+      - build-release-inputs
+      - package-store
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.store_enabled == 'true' && needs.package-store.outputs.artifact_id != ''
+    runs-on: windows-latest
+    environment: store-submission
+    timeout-minutes: 45
+    permissions:
+      actions: read
+      contents: read
+    env:
+      RELEASE_VERSION: ${{ needs.build-release-inputs.outputs.version }}
+    steps:
+      - name: Check Store product eligibility and protected credentials
+        shell: pwsh
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          if ($env:STORE_PRODUCT_IS_FREE -ne 'true') {
+              throw 'Microsoft currently supports GitHub Actions package updates only for free Store products. Confirm the product is free, then set the STORE_PRODUCT_IS_FREE repository variable to true.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:STORE_PRODUCT_ID) -or $env:STORE_PRODUCT_ID -match '(?i)(placeholder|your[_ -]?|example|todo|change me|<[^>]+>)') {
+              throw 'STORE_PRODUCT_ID must be the reviewed Partner Center product ID.'
+          }
+          foreach ($name in @('AZURE_AD_TENANT_ID', 'AZURE_AD_APPLICATION_CLIENT_ID', 'AZURE_AD_APPLICATION_SECRET', 'SELLER_ID')) {
+              if ([string]::IsNullOrWhiteSpace((Get-Item "Env:$name" -ErrorAction SilentlyContinue).Value)) {
+                  throw "Required Store credential is missing from the protected store-submission environment: $name"
+              }
+          }
+
+      - name: Download Store-specific package
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-store-submission
+          path: artifacts\store-submission
+
+      - name: Set up Microsoft Store Developer CLI
+        uses: microsoft/microsoft-store-apppublisher@cc9910a8d59f2eb55cbb83df0a3800cf3b5300e0 # v1.4
+        with:
+          version: v0.4.5
+
+      - name: Configure Partner Center credentials
+        shell: pwsh
+        env:
+          AZURE_AD_TENANT_ID: ${{ secrets.AZURE_AD_TENANT_ID }}
+          AZURE_AD_APPLICATION_CLIENT_ID: ${{ secrets.AZURE_AD_APPLICATION_CLIENT_ID }}
+          AZURE_AD_APPLICATION_SECRET: ${{ secrets.AZURE_AD_APPLICATION_SECRET }}
+          SELLER_ID: ${{ secrets.SELLER_ID }}
+        run: |
+          $configureOutput = & msstore reconfigure --tenantId $env:AZURE_AD_TENANT_ID --sellerId $env:SELLER_ID --clientId $env:AZURE_AD_APPLICATION_CLIENT_ID --clientSecret $env:AZURE_AD_APPLICATION_SECRET 2>&1
+          $configureExitCode = $LASTEXITCODE
+          $configureOutput | ForEach-Object { Write-Output $_ }
+          if ($configureExitCode -ne 0) { throw "Microsoft Store credential configuration failed with exit code $configureExitCode." }
+
+      - name: Submit Store package and report current status
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageFiles = @(Get-ChildItem -LiteralPath '.\artifacts\store-submission' -Filter 'ShareToClipboard-Store.msix' -File -Recurse)
+          if ($packageFiles.Count -ne 1) { throw "Expected exactly one Store MSIX, found $($packageFiles.Count)." }
+          $packagePath = $packageFiles[0].FullName
+
+          $signature = Get-AuthenticodeSignature -FilePath $packagePath
+          if ($signature.Status -ne 'NotSigned') { throw "Partner Center input must be unsigned so Microsoft can sign it; received status $($signature.Status)." }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($packagePath)
+          try {
+              $manifestEntry = $archive.GetEntry('AppxManifest.xml')
+              if ($null -eq $manifestEntry) { throw 'Store MSIX does not contain AppxManifest.xml.' }
+              $reader = [System.IO.StreamReader]::new($manifestEntry.Open())
+              try { [xml] $manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+          }
+          finally { $archive.Dispose() }
+          $identity = $manifest.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Identity']")
+          if ($null -eq $identity -or
+              $identity.GetAttribute('Name') -cne $env:STORE_PACKAGE_IDENTITY_NAME -or
+              $identity.GetAttribute('Publisher') -cne $env:STORE_PACKAGE_PUBLISHER -or
+              $identity.GetAttribute('Version') -cne "${env:RELEASE_VERSION}.0") {
+              throw 'Store MSIX manifest identity, publisher, or version does not match the reviewed release settings.'
+          }
+
+          $publishOutput = & msstore publish $packagePath -id $env:STORE_PRODUCT_ID 2>&1
+          $publishExitCode = $LASTEXITCODE
+          $publishOutput | ForEach-Object { Write-Output $_ }
+          if ($publishExitCode -ne 0) { throw "Microsoft Store CLI submission failed with exit code $publishExitCode." }
+
+          $statusOutput = & msstore submission status $env:STORE_PRODUCT_ID 2>&1
+          $statusExitCode = $LASTEXITCODE
+          $statusText = ($statusOutput | ForEach-Object { [string] $_ }) -join [Environment]::NewLine
+          if ($statusExitCode -ne 0) { throw "Unable to read current Partner Center submission status (exit code $statusExitCode)." }
+          if ([string]::IsNullOrWhiteSpace($statusText)) { throw 'Microsoft Store CLI returned no submission status; refusing to report an unverified submission.' }
+          Write-Output $statusText
+          if ($statusText -match '(?i)(failed|rejected)') {
+              throw "Partner Center reports a failed or rejected submission for $env:STORE_PRODUCT_ID. Review the certification report before retrying."
+          }
+          Write-Output "Store package submitted to Partner Center. The status above is not a claim of certification or publication; check Partner Center for later certification results."
+
+  publish-github-release:
+    needs:
+      - build-release-inputs
+      - sign-github-installer
+    if: github.ref == 'refs/heads/main' && needs.build-release-inputs.outputs.github_enabled == 'true'
+    runs-on: windows-latest
+    environment: github-release
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    env:
+      RELEASE_VERSION: ${{ needs.build-release-inputs.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-release-inputs.outputs.tag }}
+      RELEASE_API_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out verification script
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download signed GitHub MSIX candidate
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-signed-candidate
+          path: artifacts\github-signed
+
+      - name: Download signed executable installer candidate
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+        with:
+          name: ShareToClipboard-v${{ needs.build-release-inputs.outputs.version }}-github-installer-signed-candidate
+          path: artifacts\github-installer-signed
+
+      - name: Verify signature, timestamp, signer, and package identity
+        shell: pwsh
+        run: |
+          $packageFiles = @(Get-ChildItem -LiteralPath '.\artifacts\github-signed' -Filter 'ShareToClipboard-GitHub.msix' -File -Recurse)
+          if ($packageFiles.Count -ne 1) {
+              throw "Expected exactly one signed GitHub MSIX, found $($packageFiles.Count)."
+          }
+          & .\src\ShareToClipboard\Verify-GitHubPackage.ps1 -PackagePath $packageFiles[0].FullName -ExpectedIdentityName $env:GITHUB_PACKAGE_IDENTITY_NAME -ExpectedPublisher $env:GITHUB_PACKAGE_PUBLISHER -ExpectedVersion "${env:RELEASE_VERSION}.0"
+
+      - name: Verify installer signature and embedded MSIX
+        shell: pwsh
+        run: |
+          $installerFiles = @(Get-ChildItem -LiteralPath '.\artifacts\github-installer-signed' -Filter 'ShareToClipboardInstaller.exe' -File -Recurse)
+          if ($installerFiles.Count -ne 1) { throw "Expected exactly one signed executable installer, found $($installerFiles.Count)." }
+          $packagePath = (Get-ChildItem -LiteralPath '.\artifacts\github-signed' -Filter 'ShareToClipboard-GitHub.msix' -File -Recurse | Select-Object -First 1).FullName
+          $embeddedDirectory = Join-Path $env:GITHUB_WORKSPACE 'artifacts\github-installer-embedded'
+          if (Test-Path -LiteralPath $embeddedDirectory) { Remove-Item -LiteralPath $embeddedDirectory -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $embeddedDirectory | Out-Null
+          & .\src\ShareToClipboard\Verify-GitHubInstaller.ps1 -InstallerPath $installerFiles[0].FullName -ExpectedPublisher $env:GITHUB_PACKAGE_PUBLISHER -VerifiedPackagePath $packagePath -ExtractedPackagePath (Join-Path $embeddedDirectory 'ShareToClipboard-GitHub.msix')
+
+      - name: Create draft release and publish verified installer with checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installerPath = (Get-ChildItem -LiteralPath '.\artifacts\github-installer-signed' -Filter 'ShareToClipboardInstaller.exe' -File -Recurse | Select-Object -First 1).FullName
+          $checksumPath = Join-Path (Split-Path -Parent $installerPath) 'ShareToClipboardInstaller.exe.sha256'
+          $checksum = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText($checksumPath, "$checksum  ShareToClipboardInstaller.exe`n", [System.Text.Encoding]::ASCII)
+
+          $headers = @{
+              Authorization = "Bearer $env:RELEASE_API_TOKEN"
+              Accept = 'application/vnd.github+json'
+              'User-Agent' = 'GhostToysReleaseWorkflow'
+              'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $repositoryApi = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          $tagCheck = Invoke-WebRequest -Uri "$repositoryApi/git/ref/tags/$env:RELEASE_TAG" -Method Get -Headers $headers -SkipHttpErrorCheck
+          if ($tagCheck.StatusCode -ne 404) {
+              throw "Release tag $env:RELEASE_TAG already exists or could not be checked (HTTP $($tagCheck.StatusCode))."
+          }
+
+          $releaseBody = @{
+              tag_name = $env:RELEASE_TAG
+              target_commitish = $env:GITHUB_SHA
+              name = "Ghost Toys $env:RELEASE_TAG"
+              draft = $true
+              prerelease = $false
+              generate_release_notes = $true
+          } | ConvertTo-Json
+          $release = Invoke-RestMethod -Uri "$repositoryApi/releases" -Method Post -Headers $headers -ContentType 'application/json' -Body $releaseBody
+          $uploadUrl = $release.upload_url -replace '\{\?name,label\}$', ''
+          foreach ($assetPath in @($installerPath, $checksumPath)) {
+              $assetName = [System.Uri]::EscapeDataString([System.IO.Path]::GetFileName($assetPath))
+              $assetResponse = Invoke-WebRequest -Uri "$uploadUrl`?name=$assetName" -Method Post -Headers $headers -ContentType 'application/octet-stream' -InFile $assetPath
+              if ($assetResponse.StatusCode -lt 200 -or $assetResponse.StatusCode -ge 300) {
+                  throw "Uploading release asset failed with HTTP $($assetResponse.StatusCode)."
+              }
+          }
+
+          $publishBody = @{ draft = $false } | ConvertTo-Json
+          $publishedRelease = Invoke-RestMethod -Uri $release.url -Method Patch -Headers $headers -ContentType 'application/json' -Body $publishBody
+          if ($publishedRelease.draft) { throw 'GitHub release did not leave draft state.' }
+          Write-Output "Published $env:RELEASE_TAG with the verified executable installer and SHA-256 checksum: $($publishedRelease.html_url)"

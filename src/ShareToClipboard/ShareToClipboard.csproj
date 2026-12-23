@@ -11,6 +11,7 @@
     <Nullable>enable</Nullable>
     <RootNamespace>ShareToClipboard</RootNamespace>
     <AssemblyName>ShareToClipboard</AssemblyName>
+    <Version>1.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

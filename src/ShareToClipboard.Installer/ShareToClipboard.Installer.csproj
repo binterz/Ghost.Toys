@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>ShareToClipboard.Installer</RootNamespace>
+    <AssemblyName>ShareToClipboardInstaller</AssemblyName>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(GitHubMsixPath)' != ''">
+    <EmbeddedResource Include="$(GitHubMsixPath)" LogicalName="ShareToClipboard.Installer.GitHub.msix" />
+  </ItemGroup>
+
+  <Target Name="ValidateGitHubMsix" BeforeTargets="PrepareForBuild" Condition="'$(RequireGitHubMsix)' == 'true'">
+    <Error Condition="'$(GitHubMsixPath)' == ''" Text="Set GitHubMsixPath to the verified GitHub MSIX before publishing the installer." />
+    <Error Condition="!Exists('$(GitHubMsixPath)')" Text="The verified GitHub MSIX does not exist: $(GitHubMsixPath)" />
+  </Target>
+</Project>
