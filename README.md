@@ -2,6 +2,8 @@
 
 `ShareToClipboard` is a small packaged Windows desktop app that appears as **Copy to Clipboard** in the Windows Share sheet and copies the shared data to the system clipboard.
 
+See the [privacy policy](PRIVACY.md).
+
 ## What it supports
 
 - Text, HTML, and RTF.
