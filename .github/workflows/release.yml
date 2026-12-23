@@ -1,7 +1,13 @@
 name: Windows release package inputs
 
 on:
-  workflow_dispatch:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -11,6 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  RELEASE_COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
   DOTNET_VERSION: ${{ vars.DOTNET_VERSION }}
   GITHUB_PACKAGE_IDENTITY_NAME: ${{ vars.GITHUB_PACKAGE_IDENTITY_NAME }}
   GITHUB_PACKAGE_PUBLISHER: ${{ vars.GITHUB_PACKAGE_PUBLISHER }}
@@ -27,32 +34,8 @@ env:
   SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
 
 jobs:
-  wait-for-ci:
-    if: github.ref == 'refs/heads/main'
-    runs-on: windows-latest
-    timeout-minutes: 35
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Check out the dispatched commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Wait for successful CI on this commit
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_COMMIT_SHA: ${{ github.sha }}
-          GITHUB_API_URL: ${{ github.api_url }}
-        run: |
-          & .\src\ShareToClipboard\Wait-ForCI.ps1 -Repository $env:GITHUB_REPOSITORY -CommitSha $env:RELEASE_COMMIT_SHA -Token $env:GH_TOKEN -ApiBaseUrl $env:GITHUB_API_URL -TimeoutSeconds 1800
-
   build-release-inputs:
-    needs:
-      - wait-for-ci
-    if: github.ref == 'refs/heads/main' && needs.wait-for-ci.result == 'success'
+    if: github.event.workflow_run.name == 'CI' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     environment: release-build
     timeout-minutes: 45
@@ -68,6 +51,7 @@ jobs:
       - name: Check out full history and tags
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - name: Validate .NET SDK repository variable
@@ -186,7 +170,7 @@ jobs:
       - name: Check out reviewed packaging source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - name: Download the tested win-x64 publish payload
@@ -224,7 +208,7 @@ jobs:
       - name: Check out reviewed packaging source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
 
       - name: Download the tested win-x64 publish payload
@@ -344,7 +328,7 @@ jobs:
       - name: Check out reviewed installer source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Download signed GitHub MSIX
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
@@ -575,7 +559,7 @@ jobs:
       - name: Check out verification script
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Download signed GitHub MSIX candidate
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
@@ -632,7 +616,7 @@ jobs:
 
           $releaseBody = @{
               tag_name = $env:RELEASE_TAG
-              target_commitish = $env:GITHUB_SHA
+              target_commitish = $env:RELEASE_COMMIT_SHA
               name = "Ghost Toys $env:RELEASE_TAG"
               draft = $true
               prerelease = $false

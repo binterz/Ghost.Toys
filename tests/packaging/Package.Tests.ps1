@@ -4,7 +4,6 @@ $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'
 $packageScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Package.ps1'
 $verifyScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Verify-GitHubPackage.ps1'
 $verifyInstallerScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Verify-GitHubInstaller.ps1'
-$ciGateScript = Join-Path $repositoryRoot 'src\ShareToClipboard\Wait-ForCI.ps1'
 $installerProject = Join-Path $repositoryRoot 'src\ShareToClipboard.Installer\ShareToClipboard.Installer.csproj'
 $installerSource = Join-Path $repositoryRoot 'src\ShareToClipboard.Installer\Program.cs'
 $sourceProject = Join-Path $repositoryRoot 'src\ShareToClipboard\ShareToClipboard.csproj'
@@ -391,18 +390,21 @@ try {
     Assert-PinnedActions -WorkflowContent $ciWorkflow
 
     $releaseWorkflow = Normalize-WorkflowContent -WorkflowContent ([System.IO.File]::ReadAllText($releaseWorkflowPath))
-    $ciGateContent = [System.IO.File]::ReadAllText($ciGateScript)
-    $ciGateJob = [regex]::Match($releaseWorkflow, '(?s)  wait-for-ci:\r?\n(.*?)(?:\r?\n  [a-z][a-z-]+:\r?\n|\z)')
-    if (-not $ciGateJob.Success -or
-        $ciGateJob.Groups[1].Value -notmatch '(?m)^    permissions:\r?\n      actions: read\r?\n      contents: read$' -or
-        $ciGateJob.Groups[1].Value -notmatch 'Wait-ForCI\.ps1' -or
-        $ciGateJob.Groups[1].Value -match '(?i)secrets\.' -or
-        $releaseWorkflow -notmatch '(?s)build-release-inputs:\r?\n    needs:\r?\n      - wait-for-ci\r?\n    if: github\.ref == ''refs/heads/main'' && needs\.wait-for-ci\.result == ''success''' -or
-        $ciGateContent -notmatch 'event=push&head_sha=\$CommitSha' -or
-        $ciGateContent -notmatch 'latestObservedRun\.conclusion -ceq .success.' -or
-        $ciGateContent -notmatch 'Timed out waiting for CI run' -or
+    $ciWorkflowRunTrigger = '(?m)^on:\n  workflow_run:\n    workflows:\n      - CI\n    types:\n      - completed\n    branches:\n      - main(?:\n|$)'
+    $releaseBuildGuard = "(?m)^    if: github\.event\.workflow_run\.name == 'CI' && github\.event\.workflow_run\.conclusion == 'success' && github\.event\.workflow_run\.event == 'push' && github\.event\.workflow_run\.head_branch == 'main' && github\.event\.workflow_run\.head_repository\.full_name == github\.repository && github\.ref == 'refs/heads/main'$"
+    $checkoutCount = [regex]::Matches($releaseWorkflow, 'uses: actions/checkout@[0-9a-f]{40}').Count
+    $testedCommitCheckoutCount = [regex]::Matches($releaseWorkflow, 'ref: \$\{\{ github\.event\.workflow_run\.head_sha \}\}').Count
+    if ($releaseWorkflow -notmatch $ciWorkflowRunTrigger -or
+        $releaseWorkflow -notmatch $releaseBuildGuard -or
+        $releaseWorkflow -match '(?m)^  workflow_dispatch:$' -or
+        $releaseWorkflow -match '(?i)wait-for-ci|Wait-ForCI\.ps1' -or
+        $ciWorkflow -match '(?i)CIReleaseGate\.Tests\.ps1|Wait-ForCI\.ps1' -or
+        $checkoutCount -eq 0 -or $checkoutCount -ne $testedCommitCheckoutCount -or
+        $releaseWorkflow -notmatch '(?m)^  RELEASE_COMMIT_SHA: \$\{\{ github\.event\.workflow_run\.head_sha \}\}$' -or
+        $releaseWorkflow -notmatch 'target_commitish = \$env:RELEASE_COMMIT_SHA' -or
+        $releaseWorkflow -match 'target_commitish = \$env:GITHUB_SHA' -or
         $releaseWorkflow -match '(?m)^\s+run:\s+Write-Output "SignPath request .*completed:') {
-        throw 'Release work must wait for successful same-commit main push CI, with a bounded fail-closed gate and valid YAML reporting syntax.'
+        throw 'Release must automatically follow successful same-repository main push CI and build/tag the exact tested commit, without polling or manual dispatch.'
     }
     $repositoryVariables = @(
         'DOTNET_VERSION',
@@ -439,10 +441,9 @@ try {
     if ($releaseWorkflow -notmatch '(?m)^permissions:\r?\n  contents: read$' -or
         $releaseWorkflow -notmatch '(?m)^    if: github\.ref == ''refs/heads/main''(?:$| &&)' -or
         $releaseWorkflow -notmatch '(?m)^    environment: release-build$' -or
-        $releaseWorkflow -notmatch '(?m)^  workflow_dispatch:$' -or
-        $releaseWorkflow -match '(?s)workflow_dispatch:\s*\r?\n\s+inputs:' -or
+        $releaseWorkflow -notmatch '(?m)^  workflow_run:$' -or
         $releaseWorkflow -match '(?m)^  (push|pull_request):') {
-        throw 'Release workflow must be dispatch-only, main-only, protected by release-build, read-only, and have no untrusted inputs.'
+        throw 'Release workflow must be CI-completion-only, main-only, protected by release-build, and read-only.'
     }
     if ($releaseWorkflow -notmatch 'git tag --list' -or $releaseWorkflow -notmatch 'must be greater than the latest release tag') {
         throw 'Release workflow must reject duplicate and non-increasing versions.'
